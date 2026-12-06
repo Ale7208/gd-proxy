@@ -1,4 +1,4 @@
-# Geometry Dash proxy (Vercel)
+# Geometry Dash Webport proxy
 
 Proxy for Geometry Dash Webport, same logic as the Cloudflare Worker proxy, adapted to a Node server for Vercel.
 
