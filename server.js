@@ -1,6 +1,9 @@
 import http from 'node:http';
 import { URL } from 'node:url';
 import { Readable } from 'node:stream';
+import https from 'node:https';
+import fs from 'node:fs';
+import { SocksProxyAgent } from 'socks-proxy-agent';
 
 const ALLOWED = [
   'boomlings.com',
@@ -62,15 +65,98 @@ async function readBody(req) {
   return Buffer.concat(chunks);
 }
 
+const SOCKS_TRIES = 4;
+const SOCKS_COOLDOWN = 5 * 60 * 1000;
+const SENSITIVE = /GJAccount|gjp|password/i;
+const socksBad = new Map();
+let socksList = [];
+let socksLoadedAt = 0;
+
+function loadSocks() {
+  if (socksLoadedAt && Date.now() - socksLoadedAt < 10 * 60 * 1000) return socksList;
+  socksLoadedAt = Date.now();
+  let raw = process.env.SOCKS_PROXIES || '';
+  if (!raw) {
+    try { raw = fs.readFileSync(new URL('./socks5.txt', import.meta.url), 'utf8'); } catch { /* no file */ }
+  }
+  socksList = raw.split(/[\s,]+/).filter((s) => /^[\w.-]+:\d+$/.test(s));
+  return socksList;
+}
+
+function pickSocks() {
+  const now = Date.now();
+  const ok = loadSocks().filter((p) => (socksBad.get(p) || 0) < now);
+  for (let i = ok.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [ok[i], ok[j]] = [ok[j], ok[i]];
+  }
+  return ok.slice(0, SOCKS_TRIES);
+}
+
+function badUpstream(r) {
+  return r.status === 403 || r.status === 429 || r.status >= 500;
+}
+
+function socksRequest(proxy, target, method, headers, body) {
+  return new Promise((resolve, reject) => {
+    const mod = target.protocol === 'https:' ? https : http;
+    const req = mod.request(target, {
+      method,
+      headers: { ...headers, 'Accept-Encoding': 'identity' },
+      agent: new SocksProxyAgent('socks5h://' + proxy, { timeout: 4000 }),
+      timeout: 8000,
+    }, (r) => {
+      const h = new Headers();
+      for (const [k, v] of Object.entries(r.headers)) h.set(k, Array.isArray(v) ? v.join(', ') : v);
+      const noBody = [204, 205, 304].includes(r.statusCode);
+      resolve(new Response(noBody ? null : Readable.toWeb(r), { status: r.statusCode, headers: h }));
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+async function fetchUpstream(target, method, headers, body) {
+  let first = null;
+  try {
+    first = await fetch(target.href, { method, headers, body, redirect: 'manual' });
+    if (!badUpstream(first)) return first;
+  } catch { /* try socks below */ }
+
+  const canProxy = /(^|\.)(boomlings\.com|robtopgames\.org)$/i.test(target.hostname) &&
+    !SENSITIVE.test(target.pathname + target.search) &&
+    !(body && SENSITIVE.test(body.toString('latin1')));
+
+  if (canProxy) {
+    for (const proxy of pickSocks()) {
+      try {
+        const r = await socksRequest(proxy, target, method, headers, body);
+        if (!badUpstream(r)) {
+          console.log('via socks', proxy, r.status);
+          first?.body?.cancel().catch(() => {});
+          return r;
+        }
+        r.body?.cancel().catch(() => {});
+      } catch {
+        socksBad.set(proxy, Date.now() + SOCKS_COOLDOWN);
+      }
+    }
+  }
+  if (first) return first;
+  throw new Error('upstream fetch failed');
+}
+
 async function songLink(id) {
-  const response = await fetch('https://www.boomlings.com/database/getGJSongInfo.php', {
-    method: 'POST',
-    headers: {
+  const response = await fetchUpstream(
+    new URL('https://www.boomlings.com/database/getGJSongInfo.php'),
+    'POST',
+    {
       'Content-Type': 'application/x-www-form-urlencoded',
       'User-Agent': '',
     },
-    body: 'songID=' + encodeURIComponent(id) + '&secret=' + SONG_SECRET,
-  });
+    Buffer.from('songID=' + encodeURIComponent(id) + '&secret=' + SONG_SECRET),
+  );
 
   const parts = (await response.text()).split('~|~');
   for (let i = 0; i + 1 < parts.length; i += 2) {
@@ -130,12 +216,7 @@ async function main(req, res) {
       const ua = uaFor(target.hostname);
       headers['User-Agent'] = ua;
 
-      upstream = await fetch(target.href, {
-        method,
-        headers,
-        body: method === 'POST' ? body : undefined,
-        redirect: 'manual',
-      });
+      upstream = await fetchUpstream(target, method, headers, method === 'POST' ? body : undefined);
 
       const location = upstream.headers.get('location');
       if (upstream.status >= 300 && upstream.status < 400 && location) {
