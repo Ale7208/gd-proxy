@@ -168,7 +168,7 @@ async function songLink(id) {
 }
 
 async function main(req, res) {
-  const method = req.method ?? 'GET';
+  let method = req.method ?? 'GET';
 
   if (method === 'OPTIONS') {
     for (const [key, value] of Object.entries(CORS)) res.setHeader(key, value);
@@ -221,15 +221,24 @@ async function main(req, res) {
       const location = upstream.headers.get('location');
       if (upstream.status >= 300 && upstream.status < 400 && location) {
         if (hop >= MAX_HOPS) return reply(res, 508, 'too many redirects');
+        const previousStatus = upstream.status;
         target = new URL(location, target);
         if (!allowed(target.hostname)) {
           return reply(res, 403, 'redirect to a host not allowed: ' + target.hostname);
+        }
+
+        // Match standard fetch redirect behavior for POST requests.
+        if (previousStatus === 303 || ((previousStatus === 301 || previousStatus === 302) && method === 'POST')) {
+          method = 'GET';
+          body = undefined;
+          delete headers['Content-Type'];
         }
         continue;
       }
       break;
     }
-  } catch {
+  } catch (error) {
+    console.error('[upstream] request failed:', error?.message || error);
     return reply(res, 502, 'upstream fetch failed');
   }
 
@@ -244,14 +253,22 @@ async function main(req, res) {
     return;
   }
 
-  Readable.fromWeb(upstream.body)
-    .on('error', () => res.destroy())
-    .pipe(res);
+  const stream = Readable.fromWeb(upstream.body);
+  stream.on('error', (error) => {
+    console.error('[response] stream failed:', error?.message || error);
+    if (!res.headersSent) reply(res, 502, 'upstream response stream failed');
+    else res.destroy(error);
+  });
+  stream.pipe(res);
 }
 
 const port = Number(process.env.PORT) || 3000;
 const server = http.createServer((req, res) => {
-  main(req, res).catch(() => reply(res, 500, 'proxy internal error'));
+  main(req, res).catch((error) => {
+    console.error('[server] request failed:', error?.message || error);
+    if (!res.headersSent) reply(res, 500, 'proxy internal error');
+    else res.destroy(error);
+  });
 });
 
 server.listen(port, '0.0.0.0', () => {
